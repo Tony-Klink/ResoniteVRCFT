@@ -7,7 +7,7 @@ namespace ResoniteVRCFT;
 internal static class VrcftAvatarConfig
 {
     public const string AvatarId = "resonite_vrcft";
-    public const string AvatarName = "Resonite VRCFT (Galaxy XR)";
+    public const string AvatarName = "Resonite VRCFT";
 
     internal readonly record struct ParameterSpec(string Name, string Address, string Type);
 

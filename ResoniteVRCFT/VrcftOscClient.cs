@@ -8,8 +8,8 @@ namespace ResoniteVRCFT;
 public enum VrcftHandshakeMode
 {
     /// <summary>
-    /// Writes resonite_vrcft.json and sends /avatar/change first for minimal bandwidth;
-    /// automatically falls back to /vrcft/settings/forceRelevant if VRCFT does not respond.
+    /// Advertises OSCQuery (for Windows VRCFT 5.2+/5.4.5/6.0), writes resonite_vrcft.json and sends /avatar/change,
+    /// and automatically falls back to /vrcft/settings/forceRelevant if VRCFT does not respond.
     /// </summary>
     Auto,
 
@@ -25,8 +25,8 @@ public enum VrcftHandshakeMode
 }
 
 /// <summary>
-/// Receives OSC messages and OSC bundles from VRCFaceTracking.Avalonia and performs
-/// automatic handshake and reconnection against VRCFT's OSC input port.
+/// Receives OSC messages, OSC bundles, and VRCFT 6.0 /tracking/face/v1 binary blobs from
+/// VRCFaceTracking (Avalonia or Windows 5.x/6.0), and performs automatic handshake & OSCQuery discovery.
 /// </summary>
 public sealed class VrcftOscClient : IDisposable
 {
@@ -34,6 +34,7 @@ public sealed class VrcftOscClient : IDisposable
     private readonly object _lifecycleLock = new();
 
     private OscReceiver? _receiver;
+    private VrcftOscQueryServer? _oscQueryServer;
     private CancellationTokenSource? _cts;
     private Task? _receiveTask;
     private Task? _handshakeTask;
@@ -42,6 +43,13 @@ public sealed class VrcftOscClient : IDisposable
     private int _receivePort = 9000;
     private int _vrcftSendPort = 9001;
     private VrcftHandshakeMode _handshakeMode = VrcftHandshakeMode.Auto;
+    private bool _enableOscQuery = true;
+    private bool _preferBinaryBlob = true;
+    private volatile bool _debugLogging;
+
+    private int _loggedFirstPacket;
+    private int _loggedFirstBinaryBlob;
+    private int _loggedOscQueryConnect;
     private bool _disposed;
 
     public VrcftOscClient(VrcftTrackingState state)
@@ -49,7 +57,15 @@ public sealed class VrcftOscClient : IDisposable
         _state = state;
     }
 
-    public void StartOrReconfigure(string address, int receivePort, int vrcftSendPort, VrcftHandshakeMode handshakeMode)
+    public void SetDebugLogging(bool enabled) => _debugLogging = enabled;
+
+    public void StartOrReconfigure(
+        string address,
+        int receivePort,
+        int vrcftSendPort,
+        VrcftHandshakeMode handshakeMode,
+        bool enableOscQuery = true,
+        bool preferBinaryBlob = true)
     {
         lock (_lifecycleLock)
         {
@@ -70,8 +86,14 @@ public sealed class VrcftOscClient : IDisposable
             _receivePort = receivePort;
             _vrcftSendPort = vrcftSendPort;
             _handshakeMode = handshakeMode;
+            _enableOscQuery = enableOscQuery;
+            _preferBinaryBlob = preferBinaryBlob;
 
-            if (_handshakeMode is VrcftHandshakeMode.Auto or VrcftHandshakeMode.AvatarConfig)
+            Volatile.Write(ref _loggedFirstPacket, 0);
+            Volatile.Write(ref _loggedFirstBinaryBlob, 0);
+            Volatile.Write(ref _loggedOscQueryConnect, 0);
+
+            if (_handshakeMode is VrcftHandshakeMode.Auto or VrcftHandshakeMode.AvatarConfig || _enableOscQuery)
             {
                 VrcftAvatarConfig.EnsureConfigFilesWritten();
             }
@@ -80,7 +102,7 @@ public sealed class VrcftOscClient : IDisposable
             {
                 _receiver = new OscReceiver(_address, _receivePort);
                 _receiver.Connect();
-                ResoniteMod.Msg($"[ResoniteVRCFT] Listening for VRCFaceTracking OSC on {_address}:{_receivePort} (handshake -> {_address}:{_vrcftSendPort}, mode={_handshakeMode})");
+                ResoniteMod.Msg($"[ResoniteVRCFT] Listening for VRCFaceTracking OSC on {_address}:{_receivePort} (handshake -> {_address}:{_vrcftSendPort}, mode={_handshakeMode}, oscQuery={_enableOscQuery})");
             }
             catch (Exception ex)
             {
@@ -90,12 +112,30 @@ public sealed class VrcftOscClient : IDisposable
                 return;
             }
 
+            if (_enableOscQuery)
+            {
+                _oscQueryServer = new VrcftOscQueryServer(_receivePort, _preferBinaryBlob, OnOscQueryClientQueried);
+                _oscQueryServer.Start();
+            }
+
             _cts = new CancellationTokenSource();
             var ct = _cts.Token;
             var receiver = _receiver;
 
             _receiveTask = Task.Run(() => ReceiveLoop(receiver, ct), ct);
             _handshakeTask = Task.Run(() => HandshakeLoop(ct), ct);
+        }
+    }
+
+    private void OnOscQueryClientQueried(string endpoint)
+    {
+        if (Interlocked.Exchange(ref _loggedOscQueryConnect, 1) == 0)
+        {
+            ResoniteMod.Msg($"[ResoniteVRCFT] VRCFaceTracking connected via OSCQuery ({endpoint}).");
+        }
+        else if (_debugLogging)
+        {
+            ResoniteMod.Msg($"[ResoniteVRCFT][Debug] OSCQuery request: {endpoint}");
         }
     }
 
@@ -110,6 +150,16 @@ public sealed class VrcftOscClient : IDisposable
     private void StopInternal()
     {
         _cts?.Cancel();
+
+        try
+        {
+            _oscQueryServer?.Dispose();
+        }
+        catch
+        {
+            // Ignore shutdown errors
+        }
+        _oscQueryServer = null;
 
         try
         {
@@ -176,29 +226,68 @@ public sealed class VrcftOscClient : IDisposable
             return;
         }
 
+        // VRCFaceTracking 6.0 binary full-face tracking stream (/tracking/face/v1, 102-byte OSC blob)
+        if (message.Address == "/tracking/face/v1" && message[0] is byte[] blob)
+        {
+            if (_state.ApplyBinaryFaceBlob(blob))
+            {
+                if (Interlocked.Exchange(ref _loggedFirstBinaryBlob, 1) == 0)
+                {
+                    ResoniteMod.Msg($"[ResoniteVRCFT] Receiving VRCFaceTracking 6.0 binary face stream (/tracking/face/v1, {blob.Length} bytes).");
+                }
+                Volatile.Write(ref _loggedFirstPacket, 1);
+            }
+            return;
+        }
+
         // VRCFT native eye gaze fallback sends two floats (pitchDeg, yawDeg)
         if (message.Address == "/tracking/eye/CenterPitchYaw" && message.Count >= 2 &&
             message[0] is float pitchDeg && message[1] is float yawDeg)
         {
             _state.ApplyCenterPitchYaw(pitchDeg, yawDeg);
+            LogFirstOscPacket(message.Address);
             return;
         }
 
-        _state.ApplyParameter(message.Address, message[0]);
+        bool applied = _state.ApplyParameter(message.Address, message[0]);
+        if (applied)
+        {
+            LogFirstOscPacket(message.Address);
+        }
+        else if (_debugLogging && _state.PacketCount < 20)
+        {
+            ResoniteMod.Msg($"[ResoniteVRCFT][Debug] Ignored OSC message: {message.Address} = {message[0]} ({message[0]?.GetType().Name})");
+        }
+    }
+
+    private void LogFirstOscPacket(string address)
+    {
+        if (Interlocked.Exchange(ref _loggedFirstPacket, 1) == 0)
+        {
+            ResoniteMod.Msg($"[ResoniteVRCFT] Receiving VRCFaceTracking OSC data (first parameter: {address}).");
+        }
     }
 
     private async Task HandshakeLoop(CancellationToken ct)
     {
-        int consecutiveIdleAttempts = 0;
+        int idleAttempts = 0;
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                // Re-send handshake whenever we haven't received packets recently (e.g. startup or VRCFT restart)
-                if (_state.SecondsSinceLastAnyPacket > 3.0)
+                bool neverConnected = _state.PacketCount == 0;
+                double idleSeconds = _state.SecondsSinceLastAnyPacket;
+
+                // Before first connection, retry every ~3s so startup order doesn't matter.
+                // Once connected, DO NOT spam /avatar/change on brief pauses (VRCFT sends delta-only OSC!);
+                // only probe gently after 15s of total silence in case VRCFT was restarted.
+                if (neverConnected || idleSeconds > 15.0)
                 {
                     long countBefore = _state.PacketCount;
+
+                    // Re-announce OSCQuery via mDNS in case VRCFT launched after Resonite
+                    _oscQueryServer?.SendAnnouncement();
 
                     switch (_handshakeMode)
                     {
@@ -212,13 +301,16 @@ public sealed class VrcftOscClient : IDisposable
 
                         case VrcftHandshakeMode.Auto:
                         default:
-                            if (consecutiveIdleAttempts % 2 == 0)
+                            if (idleAttempts % 2 == 0)
                             {
                                 SendAvatarChange();
                                 await Task.Delay(1500, ct);
                                 if (_state.PacketCount == countBefore)
                                 {
-                                    ResoniteMod.Msg("[ResoniteVRCFT] No response to /avatar/change yet; sending /vrcft/settings/forceRelevant fallback.");
+                                    if (neverConnected && idleAttempts == 0)
+                                    {
+                                        ResoniteMod.Msg("[ResoniteVRCFT] No response to /avatar/change yet; sending /vrcft/settings/forceRelevant fallback.");
+                                    }
                                     SendForceRelevant(true);
                                 }
                             }
@@ -229,14 +321,14 @@ public sealed class VrcftOscClient : IDisposable
                             break;
                     }
 
-                    consecutiveIdleAttempts++;
+                    idleAttempts++;
+                    await Task.Delay(neverConnected ? 3000 : 10000, ct);
                 }
                 else
                 {
-                    consecutiveIdleAttempts = 0;
+                    idleAttempts = 0;
+                    await Task.Delay(3000, ct);
                 }
-
-                await Task.Delay(3000, ct);
             }
             catch (OperationCanceledException)
             {

@@ -1,5 +1,6 @@
 using Elements.Core;
 using FrooxEngine;
+using ResoniteModLoader;
 
 namespace ResoniteVRCFT;
 
@@ -7,7 +8,7 @@ public enum EyeGazeProjectionMode
 {
     /// <summary>
     /// Interprets VRCFT EyeX/EyeY as horizontal/vertical angles in radians.
-    /// Exact match for ALXR's NormalizedGaze (Galaxy XR Android XR OpenXR eye gaze pose).
+    /// Exact match for ALXR / Quest Pro OpenXR NormalizedGaze and works well with Pico 4 Pro UnifiedPicoModule.
     /// </summary>
     EulerRadians,
 
@@ -17,12 +18,32 @@ public enum EyeGazeProjectionMode
     Tangent,
 }
 
+public enum PupilTrackingMode
+{
+    /// <summary>
+    /// Automatically forwards pupil diameter only when real varying pupil data is detected
+    /// (enables real measured pupils on Pico 4 Pro / Vive Pro Eye while letting Resonite simulate
+    /// natural pupils on Galaxy XR / Quest Pro which output a constant 5mm placeholder).
+    /// </summary>
+    Auto,
+
+    /// <summary>
+    /// Always disable pupil diameter forwarding so Resonite simulates pupils.
+    /// </summary>
+    Off,
+
+    /// <summary>
+    /// Always forward VRCFT pupil diameter whenever a positive value is reported.
+    /// </summary>
+    ForceOn,
+}
+
 public sealed record VrcftDriverSettings(
     bool Enabled,
     bool EnableEyeTracking,
     bool EnableFaceTracking,
     bool TrackInDesktop,
-    bool EnablePupilTracking,
+    PupilTrackingMode PupilMode,
     bool UseCombinedEyeGaze,
     EyeGazeProjectionMode GazeMode,
     float EyeGazeHorizontalScale,
@@ -34,12 +55,14 @@ public sealed record VrcftDriverSettings(
     int DevicePriority);
 
 /// <summary>
-/// Native FrooxEngine IInputDriver that maps VRCFaceTracking Unified Expressions v2 (ALXR / Galaxy XR)
-/// directly to Resonite's Eyes and Mouth input devices so all standard Resonite avatars work out of the box.
+/// Native FrooxEngine IInputDriver that maps VRCFaceTracking Unified Expressions (Galaxy XR,
+/// Pico 4 Pro UnifiedPicoModule, Quest Pro, and other VRCFT modules) directly to Resonite's
+/// Eyes and Mouth input devices so all standard Resonite avatars work out of the box.
 /// </summary>
 public sealed class VrcftInputDriver : IInputDriver, IDisposable
 {
     private const float MaxEyeAngleRadians = 80f * (MathF.PI / 180f);
+    private const int InactiveDevicePriority = -100;
 
     private static readonly MouthParameterGroup[] AllMouthParameters =
     [
@@ -70,6 +93,10 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
     private Eyes? _eyes;
     private Mouth? _mouth;
 
+    private bool _wasEyesActive;
+    private bool _wasMouthActive;
+    private bool _loggedDesktopEyeHint;
+
     public int UpdateOrder => 100;
 
     public VrcftInputDriver(
@@ -85,31 +112,28 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
     public void CollectDeviceInfos(DataTreeList list)
     {
         var eyeInfo = new DataTreeDictionary();
-        eyeInfo.Add("Name", "VRCFaceTracking OSC (Galaxy XR)");
+        eyeInfo.Add("Name", "VRCFaceTracking OSC");
         eyeInfo.Add("Type", "Eye Tracking");
-        eyeInfo.Add("Model", "VRCFaceTracking ALXR");
+        eyeInfo.Add("Model", "VRCFaceTracking");
         list.Add(eyeInfo);
 
         var mouthInfo = new DataTreeDictionary();
-        mouthInfo.Add("Name", "VRCFaceTracking OSC (Galaxy XR)");
+        mouthInfo.Add("Name", "VRCFaceTracking OSC");
         mouthInfo.Add("Type", "Lip Tracking");
-        mouthInfo.Add("Model", "VRCFaceTracking ALXR");
+        mouthInfo.Add("Model", "VRCFaceTracking");
         list.Add(mouthInfo);
     }
 
     public void RegisterInputs(InputInterface inputInterface)
     {
         _input = inputInterface;
-        _eyes = new Eyes(inputInterface, "VRCFaceTracking OSC (Galaxy XR)", supportsPupilTracking: true);
-        _mouth = new Mouth(inputInterface, "VRCFaceTracking OSC (Galaxy XR)", AllMouthParameters);
+        _eyes = new Eyes(inputInterface, "VRCFaceTracking OSC", supportsPupilTracking: true);
+        _mouth = new Mouth(inputInterface, "VRCFaceTracking OSC", AllMouthParameters);
 
-        // Start inactive until packets arrive so Resonite's fallback simulation/lipsync remains uninterrupted.
-        _eyes.IsEyeTrackingActive = false;
-        _eyes.IsDeviceActive = false;
-        _eyes.SetTracking(false);
-
-        _mouth.IsTracking = false;
-        _mouth.IsDeviceActive = false;
+        // Start inactive with low priority so built-in drivers (e.g. SteamLinkOSC on Quest Pro)
+        // and fallback simulation/voice lip-sync remain undisturbed until VRCFT streams data.
+        DisableEyes();
+        DisableMouth();
     }
 
     public void UpdateInputs(float deltaTime)
@@ -120,8 +144,6 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
         }
 
         var settings = _getSettings();
-        _eyes.Priority = settings.DevicePriority;
-        _mouth.Priority = settings.DevicePriority;
 
         if (!settings.Enabled)
         {
@@ -141,17 +163,34 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
             return;
         }
 
-        bool allowedInMode = _input.VR_Active || settings.TrackInDesktop;
-        bool tracking = settings.EnableEyeTracking
-            && allowedInMode
+        bool hasEyeStream = settings.EnableEyeTracking
             && _state.IsEyeTrackingActive(settings.TrackingTimeoutSeconds);
+        bool allowedInMode = _input.VR_Active || settings.TrackInDesktop;
 
-        if (!tracking)
+        if (hasEyeStream && !allowedInMode)
+        {
+            if (!_loggedDesktopEyeHint)
+            {
+                _loggedDesktopEyeHint = true;
+                ResoniteMod.Msg("[ResoniteVRCFT] Eye tracking data is arriving, but Resonite is in Desktop mode (enable 'track_in_desktop' in mod settings to test eye tracking outside VR).");
+            }
+            DisableEyes();
+            return;
+        }
+
+        if (!hasEyeStream)
         {
             DisableEyes();
             return;
         }
 
+        if (!_wasEyesActive)
+        {
+            _wasEyesActive = true;
+            ResoniteMod.Msg("[ResoniteVRCFT] Native eye tracking ACTIVE.");
+        }
+
+        _eyes.Priority = settings.DevicePriority;
         _eyes.IsDeviceActive = true;
         _eyes.IsEyeTrackingActive = true;
         _eyes.SetTracking(true);
@@ -202,10 +241,17 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
         _eyes.RightEye.OuterBrowVertical = MathX.Clamp(_state.BrowOuterUpRight - rightBrowDown, -1f, 1f);
 
         // VRCFT PupilDiameterLeft/Right are in cm (mm * 0.1f); Resonite Eye.PupilDiameter is in meters.
-        if (settings.EnablePupilTracking && _state.PupilDiameterLeft > 0f && _state.PupilDiameterRight > 0f)
+        bool usePupils = settings.PupilMode switch
         {
-            float leftMeters = _state.PupilDiameterLeft * 0.01f;
-            float rightMeters = _state.PupilDiameterRight * 0.01f;
+            PupilTrackingMode.ForceOn => true,
+            PupilTrackingMode.Auto => _state.HasDynamicPupilData,
+            _ => false,
+        };
+
+        if (usePupils && _state.PupilDiameterLeft > 0f && _state.PupilDiameterRight > 0f)
+        {
+            float leftMeters = Math.Clamp(_state.PupilDiameterLeft * 0.01f, 0.001f, 0.012f);
+            float rightMeters = Math.Clamp(_state.PupilDiameterRight * 0.01f, 0.001f, 0.012f);
             _eyes.LeftEye.PupilDiameter = leftMeters;
             _eyes.RightEye.PupilDiameter = rightMeters;
             _eyes.CombinedEye.PupilDiameter = (leftMeters + rightMeters) * 0.5f;
@@ -237,6 +283,13 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
             return;
         }
 
+        if (!_wasMouthActive)
+        {
+            _wasMouthActive = true;
+            ResoniteMod.Msg("[ResoniteVRCFT] Native face/mouth tracking ACTIVE.");
+        }
+
+        _mouth.Priority = settings.DevicePriority;
         _mouth.IsDeviceActive = true;
         _mouth.IsTracking = true;
 
@@ -247,7 +300,7 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
         _mouth.Jaw = new float3(jawX, -mouthClosed, jawForward);
         _mouth.JawOpen = MathX.Clamp01(_state.JawOpen - mouthClosed);
 
-        // Tongue (Galaxy XR Android XR tracks Out, Left, Right, Up, Down)
+        // Tongue (Galaxy XR supports 3-axis; Pico 4 Pro & Quest Pro report TongueOut)
         float tongueX = MathX.Clamp(_state.TongueRight - _state.TongueLeft, -1f, 1f);
         float tongueY = MathX.Clamp(_state.TongueUp - _state.TongueDown, -1f, 1f);
         float tongueZ = MathX.Clamp01(_state.TongueOut);
@@ -297,13 +350,16 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
         _mouth.LipsLeftPress = MathX.Clamp01(_state.MouthPressLeft);
         _mouth.LipsRightPress = MathX.Clamp01(_state.MouthPressRight);
 
-        // Chin raise (Android XR Chin_Raiser_B -> MouthRaiserLower, Chin_Raiser_T -> MouthRaiserUpper)
+        // Chin raise
         _mouth.ChinRaiseBottom = MathX.Clamp01(_state.MouthRaiserLower);
         _mouth.ChinRaiseTop = MathX.Clamp01(_state.MouthRaiserUpper);
     }
 
     public static float3 ComputeGazeDirection(float x, float y, VrcftDriverSettings settings)
     {
+        if (!float.IsFinite(x)) x = 0f;
+        if (!float.IsFinite(y)) y = 0f;
+
         float sx = x * settings.EyeGazeHorizontalScale * (settings.InvertEyeX ? -1f : 1f);
         float sy = y * settings.EyeGazeVerticalScale * (settings.InvertEyeY ? -1f : 1f);
         float pitchOffsetRad = settings.EyePitchOffsetDegrees * (MathF.PI / 180f);
@@ -332,6 +388,14 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
         {
             return;
         }
+
+        if (_wasEyesActive)
+        {
+            _wasEyesActive = false;
+            ResoniteMod.Msg("[ResoniteVRCFT] Native eye tracking inactive.");
+        }
+
+        _eyes.Priority = InactiveDevicePriority;
         _eyes.IsEyeTrackingActive = false;
         _eyes.IsDeviceActive = false;
         _eyes.SetTracking(false);
@@ -343,6 +407,14 @@ public sealed class VrcftInputDriver : IInputDriver, IDisposable
         {
             return;
         }
+
+        if (_wasMouthActive)
+        {
+            _wasMouthActive = false;
+            ResoniteMod.Msg("[ResoniteVRCFT] Native face/mouth tracking inactive.");
+        }
+
+        _mouth.Priority = InactiveDevicePriority;
         _mouth.IsTracking = false;
         _mouth.IsDeviceActive = false;
     }

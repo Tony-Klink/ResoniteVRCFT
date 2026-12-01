@@ -5,7 +5,7 @@ namespace ResoniteVRCFT;
 
 public sealed class ResoniteVRCFTMod : ResoniteMod
 {
-    internal const string VERSION_CONSTANT = "1.0.0";
+    internal const string VERSION_CONSTANT = "1.1.0";
 
     public override string Name => "ResoniteVRCFT";
     public override string Author => "Klink";
@@ -21,7 +21,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<string> KeyListenAddress = new(
         "osc_address",
-        "IP address shared with VRCFaceTracking.Avalonia (default 127.0.0.1).",
+        "IP address shared with VRCFaceTracking (default 127.0.0.1).",
         () => "127.0.0.1");
 
     [AutoRegisterConfigKey]
@@ -39,8 +39,20 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<VrcftHandshakeMode> KeyHandshakeMode = new(
         "handshake_mode",
-        "How to activate parameter streaming in VRCFaceTracking.Avalonia (Auto tries AvatarConfig then falls back to ForceRelevant).",
+        "How to activate parameter streaming in VRCFaceTracking (Auto uses OSCQuery + AvatarConfig with ForceRelevant fallback).",
         () => VrcftHandshakeMode.Auto);
+
+    [AutoRegisterConfigKey]
+    private static readonly ModConfigurationKey<bool> KeyEnableOscQuery = new(
+        "enable_oscquery",
+        "Run built-in OSCQuery HTTP + mDNS responder for Windows VRCFaceTracking 5.2+/5.4.5/6.0 (auto-disabled if VRChat is running).",
+        () => true);
+
+    [AutoRegisterConfigKey]
+    private static readonly ModConfigurationKey<bool> KeyPreferBinaryFaceBlob = new(
+        "prefer_binary_face_blob",
+        "Advertise avatarfullfacetracking over OSCQuery so VRCFaceTracking 6.0 streams compact 102-byte /tracking/face/v1 packets (ignored by VRCFT 5.x).",
+        () => true);
 
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<bool> KeyEnableEyeTracking = new(
@@ -61,10 +73,10 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
         () => false);
 
     [AutoRegisterConfigKey]
-    private static readonly ModConfigurationKey<bool> KeyEnablePupilTracking = new(
-        "enable_pupil_tracking",
-        "Forward VRCFT pupil diameter to Resonite (leave disabled for Galaxy XR / ALXR which reports a fixed 5mm pupil).",
-        () => false);
+    private static readonly ModConfigurationKey<PupilTrackingMode> KeyPupilTrackingMode = new(
+        "pupil_tracking_mode",
+        "Pupil diameter mode: Auto enables measured pupils (e.g. Pico 4 Pro / Vive Pro Eye) and ignores fixed 5mm placeholders (Galaxy XR / Quest Pro).",
+        () => PupilTrackingMode.Auto);
 
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<bool> KeyUseCombinedEyeGaze = new(
@@ -75,7 +87,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<EyeGazeProjectionMode> KeyGazeMode = new(
         "eye_gaze_projection",
-        "Projection mode for VRCFT EyeX/EyeY (EulerRadians matches ALXR NormalizedGaze on Galaxy XR; Tangent matches tan-vector modules).",
+        "Projection mode for VRCFT EyeX/EyeY (EulerRadians matches ALXR / Quest Pro / Pico; Tangent matches tan-vector modules).",
         () => EyeGazeProjectionMode.EulerRadians);
 
     [AutoRegisterConfigKey]
@@ -93,7 +105,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<float> KeyEyePitchOffsetDegrees = new(
         "eye_pitch_offset_degrees",
-        "Vertical eye gaze calibration offset in degrees (positive shifts gaze up; helpful for headset tilt on Galaxy XR).",
+        "Vertical eye gaze calibration offset in degrees (positive shifts gaze up; helpful for headset tilt).",
         () => 0.0f);
 
     [AutoRegisterConfigKey]
@@ -111,14 +123,20 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<float> KeyTrackingTimeout = new(
         "tracking_timeout_seconds",
-        "Seconds without OSC packets before eye/face tracking is considered inactive.",
-        () => 5.0f);
+        "Seconds without any OSC packets before tracking deactivates when status booleans are absent (0 disables timeout).",
+        () => 15.0f);
 
     [AutoRegisterConfigKey]
     private static readonly ModConfigurationKey<int> KeyDevicePriority = new(
         "device_priority",
         "InputDevice priority for Resonite's Eyes and Mouth selection when tracking is active.",
         () => 100);
+
+    [AutoRegisterConfigKey]
+    private static readonly ModConfigurationKey<bool> KeyDebugLogging = new(
+        "debug_logging",
+        "Log extra OSC/OSCQuery diagnostics to the Resonite log for troubleshooting.",
+        () => false);
 
     private ModConfiguration? _config;
     private VrcftTrackingState? _state;
@@ -151,7 +169,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
         }
 
         Engine.Current.InputInterface.RegisterInputDriver(_driver);
-        Msg("[ResoniteVRCFT] Registered native Eyes & Mouth input driver.");
+        Msg($"[ResoniteVRCFT] v{VERSION_CONSTANT} registered native Eyes & Mouth input driver.");
 
         ApplyOscSettings();
     }
@@ -163,11 +181,19 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
 
     private void OnConfigurationChanged(ConfigurationChangedEvent change)
     {
+        if (change.Key == KeyDebugLogging && _config is not null)
+        {
+            _oscClient?.SetDebugLogging(_config.GetValue(KeyDebugLogging));
+            return;
+        }
+
         if (change.Key == KeyEnabled
             || change.Key == KeyListenAddress
             || change.Key == KeyReceivePort
             || change.Key == KeyVrcftSendPort
-            || change.Key == KeyHandshakeMode)
+            || change.Key == KeyHandshakeMode
+            || change.Key == KeyEnableOscQuery
+            || change.Key == KeyPreferBinaryFaceBlob)
         {
             ApplyOscSettings();
         }
@@ -179,6 +205,8 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
         {
             return;
         }
+
+        _oscClient.SetDebugLogging(_config.GetValue(KeyDebugLogging));
 
         if (!_config.GetValue(KeyEnabled))
         {
@@ -192,8 +220,10 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
         int receivePort = _config.GetValue(KeyReceivePort);
         int sendPort = _config.GetValue(KeyVrcftSendPort);
         VrcftHandshakeMode mode = _config.GetValue(KeyHandshakeMode);
+        bool enableOscQuery = _config.GetValue(KeyEnableOscQuery);
+        bool preferBinaryBlob = _config.GetValue(KeyPreferBinaryFaceBlob);
 
-        _oscClient.StartOrReconfigure(address, receivePort, sendPort, mode);
+        _oscClient.StartOrReconfigure(address, receivePort, sendPort, mode, enableOscQuery, preferBinaryBlob);
     }
 
     private VrcftDriverSettings ReadDriverSettings()
@@ -205,7 +235,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
                 EnableEyeTracking: true,
                 EnableFaceTracking: true,
                 TrackInDesktop: false,
-                EnablePupilTracking: false,
+                PupilMode: PupilTrackingMode.Auto,
                 UseCombinedEyeGaze: false,
                 GazeMode: EyeGazeProjectionMode.EulerRadians,
                 EyeGazeHorizontalScale: 1f,
@@ -213,7 +243,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
                 EyePitchOffsetDegrees: 0f,
                 InvertEyeX: false,
                 InvertEyeY: false,
-                TrackingTimeoutSeconds: 5f,
+                TrackingTimeoutSeconds: 15f,
                 DevicePriority: 100);
         }
 
@@ -222,7 +252,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
             EnableEyeTracking: _config.GetValue(KeyEnableEyeTracking),
             EnableFaceTracking: _config.GetValue(KeyEnableFaceTracking),
             TrackInDesktop: _config.GetValue(KeyTrackInDesktop),
-            EnablePupilTracking: _config.GetValue(KeyEnablePupilTracking),
+            PupilMode: _config.GetValue(KeyPupilTrackingMode),
             UseCombinedEyeGaze: _config.GetValue(KeyUseCombinedEyeGaze),
             GazeMode: _config.GetValue(KeyGazeMode),
             EyeGazeHorizontalScale: _config.GetValue(KeyEyeHorizontalScale),
@@ -230,7 +260,7 @@ public sealed class ResoniteVRCFTMod : ResoniteMod
             EyePitchOffsetDegrees: _config.GetValue(KeyEyePitchOffsetDegrees),
             InvertEyeX: _config.GetValue(KeyInvertEyeX),
             InvertEyeY: _config.GetValue(KeyInvertEyeY),
-            TrackingTimeoutSeconds: Math.Max(0.5f, _config.GetValue(KeyTrackingTimeout)),
+            TrackingTimeoutSeconds: Math.Max(0f, _config.GetValue(KeyTrackingTimeout)),
             DevicePriority: _config.GetValue(KeyDevicePriority));
     }
 }

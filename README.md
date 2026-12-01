@@ -1,19 +1,21 @@
 # ResoniteVRCFT
 
-A [ResoniteModLoader](https://github.com/resonite-modding-group/ResoniteModLoader) mod for `.NET 11` that bridges modern **[VRCFaceTracking.Avalonia](https://github.com/dfgHiatus/VRCFaceTracking.Avalonia)** (v1.1.1.0+) with **Resonite's native `Eyes` and `Mouth` tracking drivers**, tuned for the **Samsung Galaxy XR (Android XR)** using the **ALXR** module.
+A [ResoniteModLoader](https://github.com/resonite-modding-group/ResoniteModLoader) mod for `.NET 11` that bridges modern **VRCFaceTracking** (**Windows 5.x**, **Steam VRCFaceTracking 6.0**, and **[VRCFaceTracking.Avalonia](https://github.com/dfgHiatus/VRCFaceTracking.Avalonia)**) with **Resonite's native `Eyes` and `Mouth` tracking drivers**.
+
+Tested and tuned for **Samsung Galaxy XR** (ALXR), **PICO 4 Pro / Enterprise** ([UnifiedPicoModule](https://github.com/WolalaQAQ/UnifiedPicoModule)), and **Meta Quest Pro** (Meta Quest Link / OpenXR, Virtual Desktop, ALXR).
 
 ## Features
 
 - **Native Resonite `IInputDriver`**: Registers both `Eyes` and `Mouth` devices (all 17 `MouthParameterGroup`s) in `InputInterface`, so standard Resonite avatars (`EyeManager`, `AvatarRawEyeData`, `AvatarRawMouthData`, `AvatarExpressionDriver`) work out of the box with no manual Dynamic Variable wiring.
-- **Full OSC Bundle support**: Uses Resonite's bundled `Rug.Osc` to parse both `OscBundle` packets (sent by modern VRCFT 5.2+ / `VRCFaceTracking.Avalonia 1.1.1.0`) and standalone `OscMessage` packets.
-- **Zero-config VRCFT handshake & auto-reconnect**:
-  - Automatically generates `resonite_vrcft.json` (76 exact Unified Expressions v2 + status parameters) in both `~/.local/share/VRChat/vrchat/OSC/resonite/Avatars/` and Steam VRChat compatdata (if present) and sends `/avatar/change`.
-  - Automatically falls back to `/vrcft/settings/forceRelevant true` if VRCFT does not respond to `/avatar/change`.
-  - Automatically reconnects if VRCFaceTracking is launched after Resonite or restarted mid-session.
-- **Galaxy XR / ALXR Eye & Face Tuning**:
-  - Exact inverse of ALXR's `NormalizedGaze` OpenXR radian eye gaze (`EulerRadians` mode) plus optional `Tangent` mode.
-  - Full Android XR 68-expression mapping including independent eye gaze, eye widen/squint, inner/outer brows, jaw pose/open/lips-toward, cheeks, nose sneer, chin raise, lip funnel/suck/pucker/stretch/tighten/press, and 3-axis tongue tracking (`Out`, `Left/Right`, `Up/Down`).
-  - Live-configurable settings via ResoniteModSettings (ports, handshake mode, gaze scale, vertical pitch offset, combined gaze toggle, desktop tracking toggle, device priority).
+- **Works with every modern VRCFaceTracking release**:
+  - **Built-in OSCQuery HTTP + mDNS responder** (pure sockets, no admin permissions needed on Windows) so **Windows VRCFT 5.2.3 / 5.4.5 / Steam 6.0** auto-discovers Resonite without requiring VRChat to be installed or running. Auto-skips if VRChat is running.
+  - **Steam VRCFaceTracking 6.0 binary stream (`/tracking/face/v1`)**: Decodes the 102-byte `UnifiedTrackingData` OSC blob at full module frame rate (e.g. 90 Hz on Pico 4 Pro `PicoET-Enhance`), while preserving voice lip-sync for eye-only users.
+  - **Full OSC Bundle & v2 parameter support**: Parses both `OscBundle` packets (VRCFT 5.2+ / Avalonia 1.1.1.0) and standalone `OscMessage` packets, with automatic `resonite_vrcft.json` generation, `/avatar/change` handshake, and `/vrcft/settings/forceRelevant` fallback.
+- **Headset-aware behavior**:
+  - **Auto pupil tracking (`pupil_tracking_mode = Auto`)**: Automatically forwards real measured pupil diameter (e.g. PICO 4 Pro via `UnifiedPicoModule` + `PicoFacialBridge`) while ignoring fixed 5 mm placeholders (Galaxy XR / Quest Pro) so Resonite simulates natural pupils.
+  - **Clean Quest Pro priority handoff**: Elevates `Eyes`/`Mouth` priority when VRCFT is active (overriding Resonite's built-in `SteamLinkOSC_Driver`) and drops priority when idle so native drivers remain undisturbed.
+  - **Delta-safe liveness**: Respects VRCFT's delta-only OSC behavior and `EyeTrackingActive`/`ExpressionTrackingActive` status booleans so holding still never causes tracking dropouts or `/avatar/change` spam.
+  - **Live ResoniteModSettings tuning**: Ports, OSCQuery/binary blob toggles, handshake mode, gaze projection (`EulerRadians` / `Tangent`), horizontal/vertical gaze scale, vertical pitch offset, combined gaze toggle, desktop testing mode, and debug logging.
 
 ## Building (Nix + direnv)
 
@@ -29,4 +31,3 @@ Pass `-p:CopyToMods=false` to build without copying, or `-p:ResonitePath=/path/t
 ## License
 
 Licensed under the [GNU Affero General Public License v3.0](LICENSE).
-
