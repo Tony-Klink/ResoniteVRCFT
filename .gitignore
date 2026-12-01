@@ -1,0 +1,59 @@
+# Nix / direnv
+.direnv/
+result
+result-*
+
+# Build outputs & binaries
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+out/
+artifacts/
+publish/
+*.dll
+*.exe
+*.pdb
+*.mdb
+*.nupkg
+*.snupkg
+*.deps.json
+*.runtimeconfig*.json
+
+# Local game assembly copies
+Resonite/
+
+# NuGet / MSBuild caches
+packages/
+*.nuget.props
+*.nuget.targets
+project.lock.json
+project.fragment.lock.json
+*.csproj.user
+*.user
+*.userosscache
+*.sln.docstates
+*.suo
+*.cache
+*.Build.CppClean.log
+
+# Test / coverage / logs
+TestResults/
+coverage*/
+*.trx
+*.coverage
+*.log
+
+# IDEs & editors
+.vs/
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# OS clutter
+.DS_Store
+Thumbs.db
+desktop.ini
